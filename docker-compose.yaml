@@ -1,96 +1,73 @@
 services:
   db:
-    restart: always
-    image: postgres:14-alpine3.22
-    container_name: mlflow_db
-    ports:
-      - "5423:5432"
-    networks:
-      - backend
+    image: postgres:14.20-bookworm@sha256:a701f1c85fd2aa8b990fca821b9a16907f4c3d3a2eb7027e5897ccdd98a429fc
     environment:
-      POSTGRES_USER: ${PG_USER}
-      POSTGRES_PASSWORD: ${PG_PASSWORD}
-      POSTGRES_DATABASE: ${PG_DATABASE}
+      POSTGRES_USER: ${PG_USER:?Set PG_USER in .env}
+      POSTGRES_PASSWORD: ${PG_PASSWORD:?Set PG_PASSWORD in .env}
+      POSTGRES_DB: ${PG_DATABASE:?Set PG_DATABASE in .env}
     volumes:
-      - ./db_data:/var/lib/postgresql/
+      - postgres:/var/lib/postgresql/data
     healthcheck:
-      test: ["CMD", "pg_isready", "-p", "5432", "-U", "${PG_USER}"]
+      test: ["CMD-SHELL", 'pg_isready -U "$$POSTGRES_USER" -d "$$POSTGRES_DB"']
+      interval: 3s
+      timeout: 3s
+      retries: 30
+  s3:
+    image: chrislusf/seaweedfs:4.54@sha256:4b42c212543a0acd4c0e675215ecdcaf62a186ef98def76c7e12701871222d15
+    command: mini -dir=/data -bucket=${MLFLOW_BUCKET_NAME:?Set MLFLOW_BUCKET_NAME in .env},${S3_TEST_BUCKET:?Set S3_TEST_BUCKET in .env}
+    environment:
+      AWS_ACCESS_KEY_ID: ${AWS_ACCESS_KEY_ID:?Set AWS_ACCESS_KEY_ID in .env}
+      AWS_SECRET_ACCESS_KEY: ${AWS_SECRET_ACCESS_KEY:?Set AWS_SECRET_ACCESS_KEY in .env}
+    ports:
+      - "127.0.0.1:9000:8333"
+      - "127.0.0.1:9001:8888"
+    volumes:
+      - seaweed:/data
+  mlflow_server:
+    image: mlflow-tracking-demo:3.10.1
+    build: ./server
+    depends_on:
+      db:
+        condition: service_healthy
+      s3:
+        condition: service_started
+    environment:
+      AWS_ACCESS_KEY_ID: ${AWS_ACCESS_KEY_ID:?Set AWS_ACCESS_KEY_ID in .env}
+      AWS_SECRET_ACCESS_KEY: ${AWS_SECRET_ACCESS_KEY:?Set AWS_SECRET_ACCESS_KEY in .env}
+      PGHOST: db
+      PGUSER: ${PG_USER:?Set PG_USER in .env}
+      PGPASSWORD: ${PG_PASSWORD:?Set PG_PASSWORD in .env}
+      PGDATABASE: ${PG_DATABASE:?Set PG_DATABASE in .env}
+      AWS_DEFAULT_REGION: ${AWS_DEFAULT_REGION:?Set AWS_DEFAULT_REGION in .env}
+      MLFLOW_S3_ENDPOINT_URL: http://s3:8333
+    ports:
+      - "127.0.0.1:5050:5050"
+    command: >-
+      mlflow server --host 0.0.0.0 --port 5050
+      --backend-store-uri postgresql+psycopg2://
+      --allowed-hosts mlflow_server:5050,localhost:*,127.0.0.1:* --serve-artifacts --artifacts-destination s3://${MLFLOW_BUCKET_NAME:?Set MLFLOW_BUCKET_NAME in .env}/artifacts
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:5050/health')"]
       interval: 5s
       timeout: 5s
-      retries: 3
-  
-  s3:
-    restart: always
-    image: minio/minio:RELEASE.2024-07-31T05-46-26Z
-    container_name: mlflow_minio
-    ports:
-      - "9000:9000"
-      - "9001:9001"
-    networks:
-      - frontend
-      - backend
+      retries: 60
+  notebooks:
+    network_mode: service:mlflow_server
+    profiles: ["test"]
+    image: mlflow-tracking-demo:3.10.1
+    depends_on:
+      mlflow_server:
+        condition: service_healthy
     environment:
-      MINIO_ROOT_USER: ${MINIO_ROOT_USER}
-      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD}
-    command: server /data --console-address ':9001' --address ':9000'
+      S3_TEST_BUCKET: ${S3_TEST_BUCKET:?Set S3_TEST_BUCKET in .env}
+      AWS_DEFAULT_REGION: ${AWS_DEFAULT_REGION:?Set AWS_DEFAULT_REGION in .env}
+      AWS_ACCESS_KEY_ID: ${AWS_ACCESS_KEY_ID:?Set AWS_ACCESS_KEY_ID in .env}
+      AWS_SECRET_ACCESS_KEY: ${AWS_SECRET_ACCESS_KEY:?Set AWS_SECRET_ACCESS_KEY in .env}
+      MLFLOW_S3_ENDPOINT_URL: http://s3:8333
+    working_dir: /work
     volumes:
-      - ./minio_data:/data
-    healthcheck:
-      test: ["CMD", "curl", "-f", "http://localhost:9000/minio/health/live"]
-      interval: 30s
-      timeout: 20s
-      retries: 3
-
-  s3_setup:
-    image: minio/mc:RELEASE.2024-08-13T05-33-17Z
-    container_name: s3_setup
-    depends_on:
-      - s3
-    networks:
-      - backend
-    environment:
-      MINIO_ROOT_USER: ${MINIO_ROOT_USER}
-      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD}
-    entrypoint: ["/bin/sh", "-c"]
-    command: 
-      - |
-        mc alias set myminio http://s3:9000 ${MINIO_ROOT_USER} ${MINIO_ROOT_PASSWORD}
-        mc admin user svcacct add --access-key ${MLFLOW_AWS_ACCESS_KEY_ID} --secret-key ${MLFLOW_AWS_SECRET_ACCESS_KEY} myminio ${MINIO_ROOT_USER}
-        mc mb myminio/${MLFLOW_BUCKET_NAME}/artifacts
-        mc mb myminio/test-bucket
-
-  mlflow_server:
-    restart: always
-    build: ./server
-    image: mlflow_server
-    container_name: mlflow_server
-    depends_on:
-      - db
-      - s3_setup
-    ports:
-      - "5050:5000"
-    networks:
-      - frontend
-      - backend
-    environment:
-      AWS_ACCESS_KEY_ID: ${MLFLOW_AWS_ACCESS_KEY_ID}
-      AWS_SECRET_ACCESS_KEY: ${MLFLOW_AWS_SECRET_ACCESS_KEY}
-      MLFLOW_S3_ENDPOINT_URL: http://s3:9000
-      MLFLOW_S3_IGNORE_TLS: "True"
-    command: >
-      mlflow server
-      --backend-store-uri postgresql://${PG_USER}:${PG_PASSWORD}@db:5432/${PG_DATABASE}
-      --host 0.0.0.0
-      --serve-artifacts
-      --artifacts-destination s3://${MLFLOW_BUCKET_NAME}/artifacts
-    healthcheck:
-      test: ["CMD", "curl", "-f", "http://localhost:5000/"]
-      interval: 30s
-      timeout: 10s
-      retries: 3
-
-networks:
-  frontend:
-    driver: bridge
-  backend:
-    driver: bridge
+      - .:/work:ro
+    command: jupyter nbconvert --execute --to notebook --output-dir=/tmp --ExecutePreprocessor.timeout=300 test_s3.ipynb test_mlflow_sklearn.ipynb
+volumes:
+  postgres:
+  seaweed:

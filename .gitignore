@@ -6,3 +6,5 @@ mlartifacts
 minio_data
 db_data
 *.jpg
+.venv/
+.ipynb_checkpoints/
